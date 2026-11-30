@@ -1,0 +1,67 @@
+name: Private runner network check
+on: workflow_dispatch
+permissions: {}
+
+jobs:
+  check:
+    if: github.event.repository.private && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on:
+      group: private-ci-linux
+    environment: private-network-pilot
+    timeout-minutes: 3
+    env:
+      PRIVATE_HEALTH_URL: ${{ vars.PRIVATE_HEALTH_URL }}
+      PRIVATE_SERVICE_CIDR: ${{ vars.PRIVATE_SERVICE_CIDR }}
+      EGRESS_ECHO_URL: ${{ vars.EGRESS_ECHO_URL }}
+      EXPECTED_EGRESS_IP: ${{ vars.EXPECTED_EGRESS_IP }}
+    steps:
+      - name: Check private HTTPS and optional fixed public egress
+        shell: python
+        run: |
+          import http.client
+          import ipaddress
+          import os
+          from contextlib import closing
+          from urllib.parse import urlsplit
+
+          def probe(url, expected_network=None):
+              target = urlsplit(url)
+              if (target.scheme != "https" or not target.hostname or target.username is not None
+                      or target.password is not None or target.query or target.fragment):
+                  raise ValueError("Use an HTTPS URL without credentials, query, or fragment")
+              with closing(http.client.HTTPSConnection(target.hostname, target.port, timeout=10)) as conn:
+                  conn.connect()
+                  peer = ipaddress.ip_address(conn.sock.getpeername()[0])
+                  if expected_network is not None and peer not in expected_network:
+                      raise ValueError("Private TLS peer is outside PRIVATE_SERVICE_CIDR; check DNS and routing")
+                  conn.request("GET", target.path or "/", headers={"Cache-Control": "no-cache"})
+                  with closing(conn.getresponse()) as response:
+                      if response.status != 200:
+                          raise ValueError(f"Expected HTTP 200, got {response.status}; redirects are not followed")
+                      if expected_network is None:
+                          body = response.read(65)
+                          if len(body) > 64:
+                              raise ValueError("Observer must return only the public IPv4 as plain text")
+                          return ipaddress.IPv4Address(body.strip().decode("ascii"))
+
+          network = ipaddress.IPv4Network(os.environ["PRIVATE_SERVICE_CIDR"])
+          if not any(network.subnet_of(ipaddress.IPv4Network(block))
+                     for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+              raise ValueError("This IPv4 example requires an RFC 1918 private service CIDR")
+          echo = os.environ.get("EGRESS_ECHO_URL", "")
+          expected = os.environ.get("EXPECTED_EGRESS_IP", "")
+          if bool(echo) != bool(expected):
+              raise ValueError("Set both egress variables or leave both unset")
+          if expected:
+              expected_ip = ipaddress.IPv4Address(expected)
+              if not expected_ip.is_global or expected_ip.is_multicast:
+                  raise ValueError("EXPECTED_EGRESS_IP must be a public unicast IPv4 address")
+
+          probe(os.environ["PRIVATE_HEALTH_URL"], network)
+          print("PASS: verified TLS, private destination address, and HTTP 200.")
+          if expected:
+              if probe(echo) != expected_ip:
+                  raise ValueError("Source IPv4 reported by the observer differs from EXPECTED_EGRESS_IP")
+              print("PASS: the observer saw the expected public source IPv4.")
+          else:
+              print("SKIP: fixed public egress was not requested.")
